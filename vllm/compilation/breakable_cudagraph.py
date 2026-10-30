@@ -27,6 +27,7 @@ import functools
 import gc
 import logging
 import threading
+import warnings
 import weakref
 from collections.abc import Callable, Hashable
 from typing import Any, ClassVar, TypeVar
@@ -115,7 +116,8 @@ def eager_break_during_capture(fn: F) -> F:
         # weak_ref is safe to deref on replay.
         weak_args = tuple(_weak_ref_capture_arg(a) for a in args)
         weak_kwargs = {k: _weak_ref_capture_arg(v) for k, v in kwargs.items()}
-        return capture.add_eager(lambda: fn(*weak_args, **weak_kwargs))
+        name = f"{fn.__module__}.{fn.__qualname__}"
+        return capture.add_eager(lambda: fn(*weak_args, **weak_kwargs), name=name)
 
     return wrapper  # type: ignore[return-value]
 
@@ -157,6 +159,9 @@ class BreakableCUDAGraphCapture:
         self._num_eager_breaks: int = 0
         self._current_graph: torch.cuda.CUDAGraph | None = None
         self._capturing: bool = False
+        self._prev_break: str = "<model forward start>"
+        self._next_break: str = "<model forward end>"
+        self._num_empty_segments: int = 0
 
     # --- context manager protocol ----------------------------------------
 
@@ -189,13 +194,39 @@ class BreakableCUDAGraphCapture:
         if not self._capturing:
             return
         assert self._current_graph is not None
-        self._current_graph.capture_end()
+        # A segment with no kernels on the capture stream (e.g. between two
+        # adjacent eager breaks) makes PyTorch warn "The CUDA Graph is empty"
+        # as if capture ran on the wrong device or stream. That is benign here:
+        # torch raises "unjoined stream" when side-stream work is really lost,
+        # so an empty graph is just a no-op. Drop it (replaying it does
+        # nothing) and demote the warning to a debug record naming the
+        # bounding eager breaks.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self._current_graph.capture_end()
+        empty = any("CUDA Graph is empty" in str(w.message) for w in caught)
+        if empty:
+            self._num_empty_segments += 1
+            num_tokens = None
+            if is_forward_context_available():
+                desc = get_forward_context().batch_descriptor
+                num_tokens = None if desc is None else desc.num_tokens
+            logger.debug(
+                "Empty cudagraph segment %d (num_tokens=%s) between %s and %s",
+                self._num_graphs,
+                num_tokens,
+                self._prev_break,
+                self._next_break,
+            )
+            self._current_graph = None
+            self._capturing = False
+            return
         self.segments.append(self._current_graph.replay)
         self._num_graphs += 1
         self._current_graph = None
         self._capturing = False
 
-    def add_eager(self, fn: Callable[[], Any]) -> Any:
+    def add_eager(self, fn: Callable[[], Any], name: str = "<eager fn>") -> Any:
         """End the current capture segment, run ``fn`` eagerly on the
         capture stream, record ``fn`` for replay, and start a new segment.
 
@@ -203,10 +234,13 @@ class BreakableCUDAGraphCapture:
         Replay does not return values; callers should propagate any
         downstream dependencies via static output buffers.
         """
+        self._next_break = name
         self._end_segment()
         result = fn()
         self.segments.append(fn)
         self._num_eager_breaks += 1
+        self._prev_break = name
+        self._next_break = "<model forward end>"
         self._begin_segment()
         return result
 
@@ -226,10 +260,15 @@ class BreakableCUDAGraphCapture:
     def num_eager_breaks(self) -> int:
         return self._num_eager_breaks
 
+    @property
+    def num_empty_segments(self) -> int:
+        return self._num_empty_segments
+
     def __repr__(self) -> str:
         return (
             f"BreakableCUDAGraphCapture(graphs={self.num_graphs}, "
-            f"eager_breaks={self.num_eager_breaks})"
+            f"eager_breaks={self.num_eager_breaks}, "
+            f"empty_segments={self._num_empty_segments})"
         )
 
 

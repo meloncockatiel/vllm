@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import threading
+import warnings
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
@@ -247,6 +248,47 @@ def test_add_eager_creates_alternating_graph_eager_graph(cuda_capture_stream):
     assert cap.segments[1] is eager_step
     assert cap.segments[3] is eager_step
     assert counter["eager_calls"] == 2  # only the in-capture invocation
+
+
+def test_adjacent_eager_breaks_drop_empty_segment(cuda_capture_stream):
+    """Two eager breaks with no captured work between them (the engram
+    prefetch staging loop) end an empty graph: it must be dropped without
+    leaking PyTorch's "The CUDA Graph is empty" warning, and replay order
+    must stay intact."""
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    x = torch.zeros(4, device=DEVICE_TYPE)
+    log: list[str] = []
+
+    def make_eager(name, value):
+        def step():
+            log.append(name)
+            x.add_(value)
+
+        return step
+
+    cap = BreakableCUDAGraphCapture()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with cap:
+            x.add_(1.0)  # recorded in graph[0]
+            cap.add_eager(make_eager("A", 10.0))
+            cap.add_eager(make_eager("B", 100.0))  # empty segment A -> B
+            x.add_(1.0)  # recorded in graph[1]
+
+    assert cap.num_empty_segments == 1
+    assert cap.num_graphs == 2
+    assert cap.num_eager_breaks == 2
+    assert len(cap.segments) == 4  # G E E G
+    assert log == ["A", "B"]  # capture-time invocation
+
+    log.clear()
+    x.fill_(0.0)
+    cap.replay()
+    torch.accelerator.synchronize()
+    # 0 -> +1 -> +10 (A) -> +100 (B) -> +1 = 112
+    assert torch.equal(x, torch.full((4,), 112.0, device=DEVICE_TYPE))
+    assert log == ["A", "B"]
 
 
 # ---------------------------------------------------------------------------
