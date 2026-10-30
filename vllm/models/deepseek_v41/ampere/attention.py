@@ -71,7 +71,7 @@ class DeepseekV4AmpereAttention(DeepseekV4FlashMLAAttention):
             kv,
             indices,
             self.scale,
-            self.attn_sink,
+            None if self.attn_sink is None else self.attn_sink[: self._prefill_num_heads],
             out=out,
         )
 
