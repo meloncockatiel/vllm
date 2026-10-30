@@ -6,6 +6,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.config import get_current_vllm_config
+from vllm.utils.math_utils import round_up
+
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
@@ -31,6 +34,23 @@ class DeepseekV4AmpereAttention(DeepseekV4FlashMLAAttention):
         # The FP8 einsum recipe the CUDA base computes is unused on this path.
         self._einsum_recipe = None
         self._tma_aligned_scales = False
+
+        vllm_config = get_current_vllm_config()
+        if vllm_config.kernel_config.enable_jit_warmup:
+            from vllm.v1.attention.ops.xpu_mla_sparse import _bf16_mla_sparse
+
+            top_k = (
+                0
+                if self.topk_indices_buffer is None
+                else self.topk_indices_buffer.shape[-1]
+            )
+            _bf16_mla_sparse.register_warmup(
+                num_heads=self._prefill_num_heads,
+                index_topk=round_up(top_k + self.window_size, 128),
+                dim_qk=self.head_dim,
+                d_v=512,
+                block_dpe=self.head_dim - 512,
+            )
 
     def _o_proj(
         self, attn_out: torch.Tensor, positions: torch.Tensor

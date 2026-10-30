@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import Any
 
 import torch
 
@@ -8,6 +9,12 @@ from vllm.model_executor.layers.indexer_topk import (
     deep_select_topk,
     get_deep_select_stride_requirement,
     is_deep_select_supported,
+)
+from vllm.model_executor.warmup.jit_warmup import WarmupChoices, _when
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
@@ -154,6 +161,208 @@ def _mask_candidates_kernel(
     )
 
 
+def _block_scores_warmup_inputs(
+    *, block_size: int, max_row_repeat: int
+) -> dict[str, Any]:
+    """One case per Triton scalar-specialization class of the row strides.
+
+    ``stride_row``/``stride_scores`` follow the variable logits and scores
+    widths; ``stride_start`` is 0 without row bounds and 1 with them.
+    """
+    has_starts: Any = WarmupChoices(False, True)
+    stride_start: Any = WarmupChoices(0, 1)
+    _when(has_starts == (stride_start == 1))
+    stride_row: Any = WarmupChoices(16, 2, 1)
+    stride_scores: Any = WarmupChoices(16, 2, 1)
+    row_repeat: Any = WarmupChoices(1, max_row_repeat)
+    full_width: Any = WarmupChoices(True, False)
+    return dict(
+        logits=TritonWarmupTensor(torch.float32, shape=(2, stride_row)),
+        row_ks=TritonWarmupTensor(torch.int32) if has_starts else None,
+        row_ke=TritonWarmupTensor(torch.int32),
+        scores=TritonWarmupTensor(torch.float32, shape=(2, stride_scores)),
+        valid_blocks=TritonWarmupTensor(torch.int32),
+        block_size=block_size,
+        has_starts=has_starts,
+        row_repeat=row_repeat,
+        tile=128,
+        full_width=full_width,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_block_scores_kernel,
+    warmup_inputs=_block_scores_warmup_inputs,
+)
+def _block_scores(
+    logits: torch.Tensor,
+    row_ks: torch.Tensor | None,
+    row_ke: torch.Tensor,
+    scores: torch.Tensor,
+    valid_blocks: torch.Tensor,
+    *,
+    block_size: int,
+    has_starts: bool,
+    row_repeat: int,
+    tile: int,
+    full_width: bool,
+) -> DispatchSpec:
+    rows, width = logits.shape
+    return (rows, 32), dict(
+        logits=logits,
+        starts=row_ks,
+        ends=row_ke,
+        scores=scores,
+        valid_blocks=valid_blocks,
+        stride_row=logits.stride(0),
+        stride_col=logits.stride(1),
+        stride_start=row_ks.stride(0) if row_ks is not None else 0,
+        stride_end=row_ke.stride(0),
+        stride_scores=scores.stride(0),
+        width=width,
+        nblocks=scores.shape[1],
+        BLOCK_SIZE=block_size,
+        HAS_STARTS=has_starts,
+        ROW_REPEAT=row_repeat,
+        TILE=tile,
+        FULL_WIDTH=full_width,
+    )
+
+
+def _store_candidates_warmup_inputs(*, out_k: int) -> dict[str, Any]:
+    stride_row: Any = WarmupChoices(16, 2)
+    return dict(
+        values=TritonWarmupTensor(torch.float32, shape=(1, 1)),
+        indices=TritonWarmupTensor(torch.int32, shape=(1, 1)),
+        out=TritonWarmupTensor(torch.int32, shape=(1, stride_row)),
+        out_k=out_k,
+        tile=256,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_store_candidates_kernel,
+    warmup_inputs=_store_candidates_warmup_inputs,
+)
+def _store_candidates(
+    values: torch.Tensor,
+    indices: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    out_k: int,
+    tile: int,
+) -> DispatchSpec:
+    rows, k = values.shape
+    return (rows, triton.cdiv(out_k, tile)), dict(
+        values=values,
+        indices=indices,
+        output=out,
+        out_stride_row=out.stride(0),
+        out_stride_col=out.stride(1),
+        k=k,
+        OUT_K=out_k,
+        TILE=tile,
+    )
+
+
+def _candidate_flags_warmup_inputs(
+    *, topk_blocks: int, max_row_repeat: int
+) -> dict[str, Any]:
+    has_starts: Any = WarmupChoices(False, True)
+    stride_start: Any = WarmupChoices(0, 1)
+    _when(has_starts == (stride_start == 1))
+    row_repeat: Any = WarmupChoices(1, max_row_repeat)
+    return dict(
+        candidates=TritonWarmupTensor(torch.int32, shape=(2, topk_blocks)),
+        row_ks=TritonWarmupTensor(torch.int32) if has_starts else None,
+        flags=TritonWarmupTensor(torch.uint8),
+        width=2 * topk_blocks,
+        nblocks=2,
+        block_size=topk_blocks,
+        row_repeat=row_repeat,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_candidate_flags_kernel,
+    warmup_inputs=_candidate_flags_warmup_inputs,
+)
+def _candidate_flags(
+    candidates: torch.Tensor,
+    row_ks: torch.Tensor | None,
+    flags: torch.Tensor,
+    *,
+    width: int,
+    nblocks: int,
+    block_size: int,
+    row_repeat: int,
+) -> DispatchSpec:
+    return (candidates.shape[0],), dict(
+        candidates=candidates,
+        starts=row_ks,
+        flags=flags,
+        stride_row=candidates.stride(0),
+        stride_col=candidates.stride(1),
+        stride_start=row_ks.stride(0) if row_ks is not None else 0,
+        width=width,
+        nblocks=nblocks,
+        BLOCK_SIZE=block_size,
+        K=candidates.shape[1],
+        HAS_STARTS=row_ks is not None,
+        ROW_REPEAT=row_repeat,
+    )
+
+
+def _mask_candidates_warmup_inputs(
+    *, block_size: int, max_row_repeat: int
+) -> dict[str, Any]:
+    has_starts: Any = WarmupChoices(False, True)
+    stride_start: Any = WarmupChoices(0, 1)
+    _when(has_starts == (stride_start == 1))
+    stride_row: Any = WarmupChoices(16, 2, 1)
+    row_repeat: Any = WarmupChoices(1, max_row_repeat)
+    return dict(
+        logits=TritonWarmupTensor(torch.float32, shape=(2, stride_row)),
+        row_ks=TritonWarmupTensor(torch.int32) if has_starts else None,
+        row_ke=TritonWarmupTensor(torch.int32),
+        flags=TritonWarmupTensor(torch.uint8),
+        block_size=block_size,
+        row_repeat=row_repeat,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_mask_candidates_kernel,
+    warmup_inputs=_mask_candidates_warmup_inputs,
+)
+def _mask_candidates(
+    logits: torch.Tensor,
+    row_ks: torch.Tensor | None,
+    row_ke: torch.Tensor,
+    flags: torch.Tensor,
+    *,
+    block_size: int,
+    row_repeat: int,
+) -> DispatchSpec:
+    rows, width = logits.shape
+    return (rows, triton.cdiv(width, 1024)), dict(
+        logits=logits,
+        starts=row_ks,
+        ends=row_ke,
+        flags=flags,
+        stride_row=logits.stride(0),
+        stride_col=logits.stride(1),
+        stride_start=row_ks.stride(0) if row_ks is not None else 0,
+        stride_end=row_ke.stride(0),
+        width=width,
+        nblocks=triton.cdiv(width, block_size),
+        BLOCK_SIZE=block_size,
+        HAS_STARTS=row_ks is not None,
+        ROW_REPEAT=row_repeat,
+        TILE=1024,
+    )
+
+
 def select_candidate_blocks(
     logits: torch.Tensor,
     row_ks: torch.Tensor | None,
@@ -191,37 +400,29 @@ def select_candidate_blocks(
     else:
         scores = logits.new_empty((rows, nblocks))
     valid_blocks = torch.empty(rows, dtype=torch.int32, device=logits.device)
-    _block_scores_kernel[(rows, 32)](
+    _block_scores(
         logits,
         row_ks,
         row_ke,
         scores,
         valid_blocks,
-        *logits.stride(),
-        row_ks.stride(0) if row_ks is not None else 0,
-        row_ke.stride(0),
-        scores.stride(0),
-        width,
-        nblocks,
-        block_size,
-        row_ks is not None,
-        row_repeat,
-        TILE=128,
-        FULL_WIDTH=not use_deep_select,
+        block_size=block_size,
+        has_starts=row_ks is not None,
+        row_repeat=row_repeat,
+        tile=128,
+        full_width=not use_deep_select,
     )
     if use_deep_select:
         deep_select_topk(scores, topk_blocks, end=valid_blocks, output_idx=out)
         return
     # Keep the existing top-k tie behavior.
     top = scores.topk(min(topk_blocks, nblocks), dim=-1)
-    _store_candidates_kernel[(rows, triton.cdiv(topk_blocks, 256))](
+    _store_candidates(
         top.values,
         top.indices,
         out,
-        *out.stride(),
-        top.values.shape[1],
-        topk_blocks,
-        256,
+        out_k=topk_blocks,
+        tile=256,
     )
 
 
@@ -240,32 +441,20 @@ def apply_candidate_mask(
         return
     nblocks = triton.cdiv(width, block_size)
     flags = torch.empty((rows, nblocks + 1), device=logits.device, dtype=torch.uint8)
-    start_stride = row_ks.stride(0) if row_ks is not None else 0
-    _candidate_flags_kernel[(rows,)](
+    _candidate_flags(
         candidate_blocks,
         row_ks,
         flags,
-        *candidate_blocks.stride(),
-        start_stride,
-        width,
-        nblocks,
-        block_size,
-        candidate_blocks.shape[1],
-        row_ks is not None,
-        row_repeat,
+        width=width,
+        nblocks=nblocks,
+        block_size=block_size,
+        row_repeat=row_repeat,
     )
-    _mask_candidates_kernel[(rows, triton.cdiv(width, 1024))](
+    _mask_candidates(
         logits,
         row_ks,
         row_ke,
         flags,
-        *logits.stride(),
-        start_stride,
-        row_ke.stride(0),
-        width,
-        nblocks,
-        block_size,
-        row_ks is not None,
-        row_repeat,
-        1024,
+        block_size=block_size,
+        row_repeat=row_repeat,
     )

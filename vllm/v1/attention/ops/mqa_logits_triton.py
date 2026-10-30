@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton fallback for DeepGEMM's fp8_mqa_logits / fp8_paged_mqa_logits."""
+from dataclasses import dataclass
 
 import torch
 
+from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 # Paged decode: num_warps=4 dominated on A100/SM80 across {2,4,8}; the others
@@ -28,6 +31,37 @@ _PREFILL_AUTOTUNE_CONFIGS = [
 # dominated dummy grid.
 _PREFILL_WARMUP_M = 8
 _PREFILL_WARMUP_N = 8192
+
+# Triton scalar-specialization classes of the prefill kernel's (N, OUT_WIDTH)
+# pair: exact-1, divisible-by-16, and generic. The first case tunes the
+# autotune sweep; the rest hit the autotune cache and compile the winning
+# config for the remaining classes, so requests of any chunk size or KV length
+# never compile during inference.
+_PREFILL_WARMUP_SHAPES = (
+    (False, _PREFILL_WARMUP_N, _PREFILL_WARMUP_N),
+    (False, 2, 2),
+    (False, 1, 1),
+    (True, _PREFILL_WARMUP_N, _PREFILL_WARMUP_N),
+    (True, _PREFILL_WARMUP_N, 2),
+    (True, _PREFILL_WARMUP_N, 1),
+    (True, 2, _PREFILL_WARMUP_N),
+    (True, 2, 2),
+    (True, 2, 1),
+    (True, 1, _PREFILL_WARMUP_N),
+    (True, 1, 2),
+    (True, 1, 1),
+)
+
+# Same class grid for the paged decode kernel's (block-table width,
+# OUT_WIDTH) stride pair.
+_PAGED_WARMUP_SHAPES = (
+    (16, 16),
+    (16, 2),
+    (16, 1),
+    (2, 16),
+    (2, 2),
+    (2, 1),
+)
 
 
 _E4M3FN_BF16_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
@@ -464,24 +498,80 @@ def fp8_mqa_logits_triton(
     return logits
 
 
-def warmup_fp8_mqa_logits_triton(
+def _warmup_fp8_mqa_logits_case(
     num_heads: int,
     head_dim: int,
     device: torch.device,
+    row_local: bool,
+    n: int,
+    out_width: int,
 ) -> None:
-    """Prime the prefill `@triton.autotune` cache so first-call doesn't pay
-    the inline sweep (~5–8 s on A100 SM80). N is a runtime scalar, so one
-    small-M / long-N shape covers all chunk lengths."""
-    max_block_n = max(c.kwargs["BLOCK_N"] for c in _PREFILL_AUTOTUNE_CONFIGS)
     m = _PREFILL_WARMUP_M
-    n = max(_PREFILL_WARMUP_N, max_block_n)
     q = torch.empty(m, num_heads, head_dim, dtype=torch.float8_e4m3fn, device=device)
     k = torch.empty(n, head_dim, dtype=torch.float8_e4m3fn, device=device)
     scales = torch.zeros(n, dtype=torch.float32, device=device)
     weights = torch.zeros(m, num_heads, dtype=torch.float32, device=device)
     ks = torch.zeros(m, dtype=torch.int32, device=device)
     ke = torch.full((m,), n, dtype=torch.int32, device=device)
-    fp8_mqa_logits_triton(q, (k, scales), weights, ks, ke)
+    fp8_mqa_logits_triton(
+        q,
+        (k, scales),
+        weights,
+        ks,
+        ke,
+        max_seqlen_k=out_width if row_local else None,
+    )
+
+
+def warmup_fp8_mqa_logits_triton(
+    num_heads: int,
+    head_dim: int,
+    device: torch.device,
+) -> None:
+    """Prime the prefill `@triton.autotune` cache and every Triton
+    specialization class of the runtime (N, OUT_WIDTH) scalars.
+
+    The first case is the chunked-prefill tuning shape (small M, long N) so
+    autotune picks a tile sized for real serving rather than a launch-
+    overhead-dominated dummy grid; the rest hit the autotune cache and only
+    compile the winning config.
+    """
+    for row_local, n, out_width in _PREFILL_WARMUP_SHAPES:
+        _warmup_fp8_mqa_logits_case(
+            num_heads, head_dim, device, row_local, n, out_width
+        )
+
+
+def _warmup_fp8_paged_mqa_logits_case(
+    num_heads: int,
+    head_dim: int,
+    block_size: int,
+    device: torch.device,
+    per_token_context: bool,
+    next_n: int,
+    bt_width: int,
+    out_width: int,
+) -> None:
+    # The kernel writes `context_len` logits columns, so keep the context
+    # within the warmed output width; values never affect compilation.
+    context_len = min(block_size, out_width)
+    q = torch.empty(
+        1, next_n, num_heads, head_dim, dtype=torch.float8_e4m3fn, device=device
+    )
+    kv_cache = torch.zeros(
+        2, block_size, 1, head_dim + 4, dtype=torch.uint8, device=device
+    )
+    weights = torch.zeros(next_n, num_heads, dtype=torch.float32, device=device)
+    if per_token_context:
+        context_lens = torch.full(
+            (1, next_n), context_len, dtype=torch.int32, device=device
+        )
+    else:
+        context_lens = torch.tensor([context_len], dtype=torch.int32, device=device)
+    block_tables = torch.zeros(1, bt_width, dtype=torch.int32, device=device)
+    fp8_paged_mqa_logits_triton(
+        q, kv_cache, weights, context_lens, block_tables, max_model_len=out_width
+    )
 
 
 def warmup_fp8_paged_mqa_logits_triton(
@@ -489,18 +579,91 @@ def warmup_fp8_paged_mqa_logits_triton(
     head_dim: int,
     block_size: int,
     device: torch.device,
+    next_n: int = 1,
 ) -> None:
     """Prime the paged-decode `@triton.autotune` cache for the indexer's
-    logits kernel (see `warmup_fp8_mqa_logits_triton` for rationale).
+    logits kernel (see `warmup_fp8_mqa_logits_triton` for rationale), and
+    compile the ``(per_token_context, next_n)`` constexpr variants plus the
+    specialization classes of its variable strides.
     """
-    num_blocks = 2
-    q = torch.empty(1, 1, num_heads, head_dim, dtype=torch.float8_e4m3fn, device=device)
-    kv_cache = torch.zeros(
-        num_blocks, block_size, 1, head_dim + 4, dtype=torch.uint8, device=device
-    )
-    weights = torch.zeros(1, num_heads, dtype=torch.float32, device=device)
-    context_lens = torch.tensor([block_size], dtype=torch.int32, device=device)
-    block_tables = torch.zeros(1, 1, dtype=torch.int32, device=device)
-    fp8_paged_mqa_logits_triton(
-        q, kv_cache, weights, context_lens, block_tables, max_model_len=block_size
-    )
+    for per_token_context, nn in ((False, 1), (True, 1), (True, next_n)):
+        for bt_width, out_width in _PAGED_WARMUP_SHAPES:
+            _warmup_fp8_paged_mqa_logits_case(
+                num_heads,
+                head_dim,
+                block_size,
+                device,
+                per_token_context,
+                nn,
+                bt_width,
+                out_width,
+            )
+
+
+@dataclass(frozen=True)
+class _MqaLogitsWarmupCase:
+    paged: bool
+    num_heads: int
+    head_dim: int
+    block_size: int
+    next_n: int
+    per_token_context: bool
+    row_local: bool
+    kv_rows: int
+    out_width: int
+
+
+class _MqaLogitsAutotuneWarmup(VllmJitKernel[_MqaLogitsWarmupCase]):
+    """Registry entry for the real-launch MQA-logits warmups above.
+
+    These run the `@triton.autotune` sweep, so unlike the compile-only Triton
+    owners they execute their keys as GPU launches at the JIT-warmup stage.
+    """
+
+    def get_warmup_keys(
+        self,
+        *,
+        num_heads: int,
+        head_dim: int,
+        block_size: int,
+        next_n: int,
+    ) -> list[_MqaLogitsWarmupCase]:
+        cases = [
+            _MqaLogitsWarmupCase(
+                False, num_heads, head_dim, block_size, next_n,
+                False, row_local, n, out_width,
+            )
+            for row_local, n, out_width in _PREFILL_WARMUP_SHAPES
+        ]
+        cases += [
+            _MqaLogitsWarmupCase(
+                True, num_heads, head_dim, block_size, nn,
+                per_token_context, False, bt_width, out_width,
+            )
+            for per_token_context, nn in ((False, 1), (True, 1), (True, next_n))
+            for bt_width, out_width in _PAGED_WARMUP_SHAPES
+        ]
+        return cases
+
+    def compile(self, case: _MqaLogitsWarmupCase) -> None:
+        device = torch.device(current_platform.device_type)
+        if case.paged:
+            _warmup_fp8_paged_mqa_logits_case(
+                case.num_heads,
+                case.head_dim,
+                case.block_size,
+                device,
+                case.per_token_context,
+                case.next_n,
+                case.kv_rows,
+                case.out_width,
+            )
+        else:
+            _warmup_fp8_mqa_logits_case(
+                case.num_heads,
+                case.head_dim,
+                device,
+                case.row_local,
+                case.kv_rows,
+                case.out_width,
+            )

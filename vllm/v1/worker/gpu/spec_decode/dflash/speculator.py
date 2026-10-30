@@ -10,6 +10,12 @@ from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.jit_warmup import WarmupChoices
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -67,6 +73,21 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.parallel_drafting_token_id = get_parallel_drafting_token_id(
             self.draft_model_config.hf_config
         )
+
+        if vllm_config.kernel_config.enable_jit_warmup:
+            # prepare_dflash_inputs is first called during serving (speculator
+            # dummy runs skip it), so warm its kernel here.
+            _prepare_dflash_inputs.register_warmup(
+                block_size=vllm_config.cache_config.block_size,
+                parallel_drafting_token_id=self.parallel_drafting_token_id,
+                num_query_per_req=self.num_query_per_req,
+                num_speculative_steps=self.num_speculative_steps,
+                max_num_reqs=self.max_num_reqs,
+                max_num_tokens=self.max_num_tokens,
+                max_model_len=self.max_model_len,
+                cp_size=self.dcp_size,
+                cp_interleave=vllm_config.parallel_config.cp_kv_cache_interleave_size,
+            )
 
         from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
 
@@ -843,6 +864,150 @@ def _prepare_dflash_inputs_kernel(
                 tl.store(out_query_slot_mapping_ptr + block, PAD_SLOT_ID, mask=mask)
 
 
+def _prepare_dflash_inputs_warmup_inputs(
+    *,
+    block_size: int,
+    parallel_drafting_token_id: int,
+    num_query_per_req: int,
+    num_speculative_steps: int,
+    max_num_reqs: int,
+    max_num_tokens: int,
+    max_model_len: int,
+    cp_size: int,
+    cp_interleave: int,
+) -> dict[str, Any]:
+    """Exact config values, plus the classes of the runtime-variable scalars.
+
+    ``sample_from_anchor`` is a constexpr that subclasses set after this
+    kernel's owner is constructed, so warm both variants.
+    """
+    sample_from_anchor: Any = WarmupChoices(False, True)
+    cp_rank: Any = WarmupChoices(0, 1, 2)
+    block_table_stride: Any = WarmupChoices(16, 2)
+    return dict(
+        out_input_ids=TritonWarmupTensor(torch.int64),
+        out_query_positions=TritonWarmupTensor(torch.int64),
+        out_is_padding=TritonWarmupTensor(torch.bool),
+        out_query_start_loc=TritonWarmupTensor(torch.int32),
+        out_seq_lens=TritonWarmupTensor(torch.int32),
+        out_query_slot_mapping=TritonWarmupTensor(torch.int64),
+        out_context_positions=TritonWarmupTensor(torch.int64),
+        out_context_slot_mapping=TritonWarmupTensor(torch.int64),
+        out_sample_indices=TritonWarmupTensor(torch.int32),
+        out_sample_pos=TritonWarmupTensor(torch.int32),
+        out_sample_idx_mapping=TritonWarmupTensor(torch.int32),
+        out_temperature=TritonWarmupTensor(torch.float32),
+        out_seeds=TritonWarmupTensor(torch.int64),
+        target_positions=TritonWarmupTensor(torch.int64),
+        target_query_start_loc=TritonWarmupTensor(torch.int32),
+        idx_mapping=TritonWarmupTensor(torch.int32),
+        last_sampled=TritonWarmupTensor(torch.int64),
+        next_prefill_tokens=TritonWarmupTensor(torch.int64),
+        num_sampled=TritonWarmupTensor(torch.int32),
+        num_rejected=TritonWarmupTensor(torch.int32),
+        temperature=TritonWarmupTensor(torch.float32),
+        seeds=TritonWarmupTensor(torch.int64),
+        block_table=TritonWarmupTensor(torch.int32, shape=(1, block_table_stride)),
+        block_size=block_size,
+        parallel_drafting_token_id=parallel_drafting_token_id,
+        num_query_per_req=num_query_per_req,
+        num_speculative_steps=num_speculative_steps,
+        max_num_reqs=max_num_reqs,
+        max_num_tokens=max_num_tokens,
+        max_model_len=max_model_len,
+        cp_rank=cp_rank,
+        sample_from_anchor=sample_from_anchor,
+        cp_size=cp_size,
+        cp_interleave=cp_interleave,
+        num_reqs=1,
+        num_blocks=1,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_prepare_dflash_inputs_kernel,
+    warmup_inputs=_prepare_dflash_inputs_warmup_inputs,
+)
+def _prepare_dflash_inputs(
+    out_input_ids: torch.Tensor,
+    out_query_positions: torch.Tensor,
+    out_is_padding: torch.Tensor,
+    out_query_start_loc: torch.Tensor,
+    out_seq_lens: torch.Tensor,
+    out_query_slot_mapping: torch.Tensor,
+    out_context_positions: torch.Tensor,
+    out_context_slot_mapping: torch.Tensor,
+    out_sample_indices: torch.Tensor,
+    out_sample_pos: torch.Tensor,
+    out_sample_idx_mapping: torch.Tensor,
+    out_temperature: torch.Tensor,
+    out_seeds: torch.Tensor,
+    target_positions: torch.Tensor,
+    target_query_start_loc: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    last_sampled: torch.Tensor,
+    next_prefill_tokens: torch.Tensor,
+    num_sampled: torch.Tensor,
+    num_rejected: torch.Tensor,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    cp_rank: int,
+    cp_size: int,
+    cp_interleave: int,
+    parallel_drafting_token_id: int,
+    num_query_per_req: int,
+    num_speculative_steps: int,
+    max_num_reqs: int,
+    max_num_tokens: int,
+    max_model_len: int,
+    sample_from_anchor: bool,
+    *,
+    num_reqs: int,
+    num_blocks: int,
+) -> DispatchSpec:
+    return (num_reqs, num_blocks), dict(
+        out_input_ids_ptr=out_input_ids,
+        out_query_positions_ptr=out_query_positions,
+        out_is_padding_ptr=out_is_padding,
+        out_query_start_loc_ptr=out_query_start_loc,
+        out_seq_lens_ptr=out_seq_lens,
+        out_query_slot_mapping_ptr=out_query_slot_mapping,
+        out_context_positions_ptr=out_context_positions,
+        out_context_slot_mapping_ptr=out_context_slot_mapping,
+        out_sample_indices_ptr=out_sample_indices,
+        out_sample_pos_ptr=out_sample_pos,
+        out_sample_idx_mapping_ptr=out_sample_idx_mapping,
+        out_temperature_ptr=out_temperature,
+        out_seeds_ptr=out_seeds,
+        target_positions_ptr=target_positions,
+        target_query_start_loc_ptr=target_query_start_loc,
+        idx_mapping_ptr=idx_mapping,
+        last_sampled_ptr=last_sampled,
+        next_prefill_tokens_ptr=next_prefill_tokens,
+        num_sampled_ptr=num_sampled,
+        num_rejected_ptr=num_rejected,
+        temperature_ptr=temperature,
+        seeds_ptr=seeds,
+        block_table_ptr=block_table,
+        block_table_stride=block_table.stride(0),
+        parallel_drafting_token_id=parallel_drafting_token_id,
+        block_size=block_size,
+        num_query_per_req=num_query_per_req,
+        num_speculative_steps=num_speculative_steps,
+        max_num_reqs=max_num_reqs,
+        max_num_tokens=max_num_tokens,
+        max_model_len=max_model_len,
+        cp_rank=cp_rank,
+        SAMPLE_FROM_ANCHOR=sample_from_anchor,
+        PAD_SLOT_ID=PAD_SLOT_ID,
+        CP_SIZE=cp_size,
+        CP_INTERLEAVE=cp_interleave,
+        BLOCK_SIZE=128,
+    )
+
+
 def prepare_dflash_inputs(
     input_buffers: InputBuffers,
     query_slot_mapping: torch.Tensor,
@@ -890,7 +1055,7 @@ def prepare_dflash_inputs(
     max_tokens_per_req = max_target_query_len + num_query_per_req
     BLOCK_SIZE = 128
     num_blocks = triton.cdiv(max_tokens_per_req, BLOCK_SIZE)
-    _prepare_dflash_inputs_kernel[(num_reqs, num_blocks)](
+    _prepare_dflash_inputs(
         input_buffers.input_ids,
         input_buffers.positions,
         input_buffers.is_padding,
@@ -914,18 +1079,17 @@ def prepare_dflash_inputs(
         input_temperature,
         input_seeds,
         block_table,
-        block_table.stride(0),
-        parallel_drafting_token_id,
-        block_size,
-        num_query_per_req,
-        num_speculative_steps,
-        max_num_reqs,
-        max_num_tokens,
-        max_model_len,
-        cp_rank,
-        SAMPLE_FROM_ANCHOR=sample_from_anchor,
-        PAD_SLOT_ID=PAD_SLOT_ID,
-        CP_SIZE=cp_size,
-        CP_INTERLEAVE=cp_interleave,
-        BLOCK_SIZE=BLOCK_SIZE,
+        block_size=block_size,
+        cp_rank=cp_rank,
+        cp_size=cp_size,
+        cp_interleave=cp_interleave,
+        parallel_drafting_token_id=parallel_drafting_token_id,
+        num_query_per_req=num_query_per_req,
+        num_speculative_steps=num_speculative_steps,
+        max_num_reqs=max_num_reqs,
+        max_num_tokens=max_num_tokens,
+        max_model_len=max_model_len,
+        sample_from_anchor=sample_from_anchor,
+        num_reqs=num_reqs,
+        num_blocks=num_blocks,
     )

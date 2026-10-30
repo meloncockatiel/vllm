@@ -1186,6 +1186,45 @@ class SparseAttnIndexer(CustomOp):
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
+            if current_platform.is_cuda() and not is_deep_gemm_supported():
+                # Triton fallback for the MQA logits: cover the runtime
+                # specialization classes so requests never trigger compiles.
+                from vllm.v1.attention.ops.mqa_logits_triton import (
+                    _MqaLogitsAutotuneWarmup,
+                )
+
+                hf_text_config = vllm_config.model_config.hf_text_config
+                _MqaLogitsAutotuneWarmup().register_warmup(
+                    num_heads=getattr(hf_text_config, "index_n_heads", 64),
+                    head_dim=self.head_dim,
+                    block_size=vllm_config.cache_config.block_size,
+                    next_n=vllm_config.num_speculative_tokens + 1,
+                )
+
+            if self.candidate_blocks is not None:
+                from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+                    _block_scores,
+                    _candidate_flags,
+                    _mask_candidates,
+                    _store_candidates,
+                )
+
+                topk_blocks = self.candidate_blocks.shape[1]
+                max_row_repeat = vllm_config.num_speculative_tokens + 1
+                _block_scores.register_warmup(
+                    block_size=self.candidate_block_size,
+                    max_row_repeat=max_row_repeat,
+                )
+                _store_candidates.register_warmup(out_k=topk_blocks)
+                _candidate_flags.register_warmup(
+                    topk_blocks=topk_blocks,
+                    max_row_repeat=max_row_repeat,
+                )
+                _mask_candidates.register_warmup(
+                    block_size=self.candidate_block_size,
+                    max_row_repeat=max_row_repeat,
+                )
+
             if self.dcp_world_size > 1 and current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,

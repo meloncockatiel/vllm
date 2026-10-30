@@ -1,8 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import Any
 
 import torch
 
+from vllm.model_executor.warmup.jit_warmup import WarmupChoices
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 
 
@@ -176,6 +183,105 @@ def _bf16_mla_sparse_kernel(
     tl.store(max_logits_ptr + offs_lse, max_logits, mask=mask_h)
 
 
+_BLOCK_H = 16
+_BLOCK_M = 32
+_BLOCK_N = 16
+
+
+def _bf16_mla_sparse_warmup_inputs(
+    *,
+    num_heads: int,
+    index_topk: int,
+    dim_qk: int,
+    d_v: int,
+    block_dpe: int,
+) -> dict[str, Any]:
+    """One case per Triton scalar-specialization class of the token counts.
+
+    Everything else in the compile key (``kv_group_num``, ``index_topk``,
+    head/dim tiles) is fixed by the registration parameters, and tensor
+    strides follow the compact runtime layouts.
+    """
+    seq_q: Any = WarmupChoices(16, 2, 1)
+    seq_kv: Any = WarmupChoices(16, 2)
+    return dict(
+        q=TritonWarmupTensor(
+            torch.bfloat16, shape=(seq_q, num_heads, dim_qk)
+        ),
+        kv=TritonWarmupTensor(torch.bfloat16, shape=(seq_kv, 1, dim_qk)),
+        indices=TritonWarmupTensor(torch.int32, shape=(seq_q, 1, index_topk)),
+        out=TritonWarmupTensor(torch.bfloat16, shape=(seq_q, num_heads, d_v)),
+        softmax_lse=TritonWarmupTensor(torch.float32, shape=(seq_q, num_heads)),
+        max_logits=TritonWarmupTensor(torch.float32, shape=(seq_q, num_heads)),
+        sm_scale=0.1,
+        d_v=d_v,
+        block_dpe=block_dpe,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_bf16_mla_sparse_kernel,
+    warmup_inputs=_bf16_mla_sparse_warmup_inputs,
+)
+def _bf16_mla_sparse(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    out: torch.Tensor,
+    softmax_lse: torch.Tensor,
+    max_logits: torch.Tensor,
+    *,
+    sm_scale: float,
+    d_v: int,
+    block_dpe: int,
+) -> DispatchSpec:
+    num_tokens, num_heads_q, dim_qk = q.shape
+    _, num_heads_kv, _ = kv.shape
+    index_topk = indices.shape[2]
+    kv_group_num = num_heads_q // num_heads_kv
+    block_dmodel = dim_qk - block_dpe
+    v = kv[..., :d_v]
+    grid = (
+        num_tokens,
+        triton.cdiv(num_heads_q, min(_BLOCK_H, kv_group_num)),
+    )
+    return grid, dict(
+        q_buffer=q,
+        k_buffer=kv,
+        v_buffer=v,
+        indices_ptr=indices,
+        out_ptr=out,
+        softmax_lse_ptr=softmax_lse,
+        max_logits_ptr=max_logits,
+        seq_q=num_tokens,
+        seq_kv=kv.shape[0],
+        h_q=num_heads_q,
+        dim_qk=dim_qk,
+        dim_v=d_v,
+        stride_q_token=q.stride(0),
+        stride_q_head=q.stride(1),
+        stride_k_token=kv.stride(0),
+        stride_k_head=kv.stride(1),
+        stride_v_token=v.stride(0),
+        stride_v_head=v.stride(1),
+        stride_out_token=out.stride(0),
+        stride_out_head=out.stride(1),
+        stride_lse=softmax_lse.stride(0),
+        stride_indices_token=indices.stride(0),
+        stride_indices_head=indices.stride(1),
+        sm_scale=sm_scale,
+        kv_group_num=kv_group_num,
+        index_topk=index_topk,
+        BLOCK_H=_BLOCK_H,
+        BLOCK_M=_BLOCK_M,
+        BLOCK_N=_BLOCK_N,
+        BLOCK_DV=d_v,
+        BLOCK_DMODEL=block_dmodel,
+        BLOCK_DPE=block_dpe,
+        LOGE2=LOGE2,
+    )
+
+
 # reference implementation of bf16 sparse prefill kernel
 def triton_bf16_mla_sparse_interface(
     q: torch.Tensor,  # [num_tokens, num_heads_q, dim_qk]
@@ -207,27 +313,17 @@ def triton_bf16_mla_sparse_interface(
     # for deepseek v3.2, index topk should be 2048
     _, _, index_topk = indices.shape
 
-    BLOCK_H = 16
     BLOCK_DPE = block_dpe
     BLOCK_DMODEL = dim_qk - BLOCK_DPE
-    BLOCK_M = 32
-    BLOCK_N = 16
-    BLOCK_DV = 512
-    assert d_v == BLOCK_DV, "only support d_v = 512"
+    assert d_v == 512, "only support d_v = 512"
 
     assert dim_qk == BLOCK_DMODEL + BLOCK_DPE, (
         "dim_qk does not match BLOCK_DMODEL + BLOCK_DPE"
     )
     assert num_heads_kv == 1, "only support kv head = 1 for now"
-    assert index_topk % BLOCK_N == 0, "index_topk must be multiple of BLOCK_N"
+    assert index_topk % _BLOCK_N == 0, "index_topk must be multiple of BLOCK_N"
 
     sm_scale *= LOG2E
-
-    kv_group_num = num_heads_q // num_heads_kv
-    grid = (
-        num_tokens,
-        triton.cdiv(num_heads_q, min(BLOCK_H, kv_group_num)),
-    )
 
     out = torch.zeros((num_tokens, num_heads_q, d_v), dtype=q.dtype, device=q.device)
     softmax_lse = torch.zeros(
@@ -237,43 +333,16 @@ def triton_bf16_mla_sparse_interface(
         (num_tokens, num_heads_q), dtype=torch.float32, device=q.device
     )
 
-    k = kv
-    v = kv[..., :d_v]
-
-    _bf16_mla_sparse_kernel[grid](
-        q_buffer=q,
-        k_buffer=k,
-        v_buffer=v,
-        indices_ptr=indices,
-        out_ptr=out,
-        softmax_lse_ptr=softmax_lse,
-        max_logits_ptr=max_logits,
-        seq_q=num_tokens,
-        seq_kv=kv.shape[0],
-        h_q=num_heads_q,
-        dim_qk=dim_qk,
-        dim_v=d_v,
-        stride_q_token=q.stride(0),
-        stride_q_head=q.stride(1),
-        stride_k_token=k.stride(0),
-        stride_k_head=k.stride(1),
-        stride_v_token=v.stride(0),
-        stride_v_head=v.stride(1),
-        stride_out_token=out.stride(0),
-        stride_out_head=out.stride(1),
-        stride_lse=softmax_lse.stride(0),
-        stride_indices_token=indices.stride(0),
-        stride_indices_head=indices.stride(1),
+    _bf16_mla_sparse(
+        q,
+        kv,
+        indices,
+        out,
+        softmax_lse,
+        max_logits,
         sm_scale=sm_scale,
-        kv_group_num=kv_group_num,
-        index_topk=index_topk,
-        BLOCK_H=BLOCK_H,
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        BLOCK_DV=BLOCK_DV,
-        BLOCK_DMODEL=BLOCK_DMODEL,
-        BLOCK_DPE=BLOCK_DPE,
-        LOGE2=LOGE2,
+        d_v=d_v,
+        block_dpe=block_dpe,
     )
 
     return out, max_logits, softmax_lse

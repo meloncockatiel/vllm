@@ -298,9 +298,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.use_aux_hidden_state_outputs = False
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
-                self.speculator = init_speculator(
-                    self.vllm_config, self.device, self.req_states
-                )
+                # Capture the speculator's JIT warmup registrations too.
+                with self.jit_warmup_registry.activate():
+                    self.speculator = init_speculator(
+                        self.vllm_config, self.device, self.req_states
+                    )
 
             self.use_aux_hidden_state_outputs = requires_aux_hidden_states(
                 self.speculative_config
