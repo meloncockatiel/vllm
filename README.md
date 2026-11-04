@@ -1,3 +1,17 @@
+> **SM80 (Ampere) port — not upstream vLLM.** This branch
+> (`dsv4-ampere`, on top of upstream tag `v0.33.0`) adds the Ampere paths
+> needed to serve **DeepSeek-V4.1-Flash** on 8×A100-SXM4-80GB: TP8 + expert
+> parallelism, fp8 KV cache, the sparse-MLA Triton fallback for SM80
+> (DeepGEMM and the FP4-native kernels are SM90/SM100-only), SWA bounded
+> replay, the engram CPU-offload path and DSpark speculative decoding. The
+> tree is built text-only
+> (`VLLM_SKIP_FLASH_ATTN=1 VLLM_SM80_MINIMAL_BUILD=1 TORCH_CUDA_ARCH_LIST=8.0`),
+> so the ViT needs `--mm-encoder-attn-backend TRITON_ATTN`.
+>
+> Measured throughput, correctness results, serve scripts and the benchmark
+> suite are kept in the companion working tree `vllm-deepseek-sm80`
+> (`RESULTS.md`, `PERF_ANALYSIS.md`).
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
